@@ -1,6 +1,8 @@
 # Build artifacts
 /target
 /dist
+# Exe staged for the installer build
+/installer/Main.exe
 
 # Runtime data (regenerate with: Main.exe --sync-assets)
 /data

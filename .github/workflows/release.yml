@@ -1,0 +1,57 @@
+name: Release
+
+# Push a version tag (e.g. v0.2.0) to build the app, compile the installer,
+# and publish a GitHub Release with both the installer (first install) and the
+# raw Main.exe (consumed by the in-app auto-updater).
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          echo "value=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Update Rust toolchain
+        run: rustup update stable; rustup default stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Stage executable
+        shell: pwsh
+        run: |
+          Copy-Item target/release/tarkov_inventory_price_calculator.exe installer/Main.exe -Force
+          Copy-Item target/release/tarkov_inventory_price_calculator.exe Main.exe -Force
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.value }}" installer/setup.iss
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            "dist/TarkovInventoryPriceCalculator-Setup.exe" `
+            "Main.exe" `
+            --title "$env:GITHUB_REF_NAME" `
+            --generate-notes

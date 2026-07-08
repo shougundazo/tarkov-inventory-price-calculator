@@ -3,6 +3,7 @@ mod db;
 mod ocr;
 mod price_api;
 mod recognition;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -190,6 +191,8 @@ struct TarkovApp {
     is_updating_prices: bool,
     is_recognizing: bool,
     recognition_summary: Option<RecognitionSummary>,
+    pending_update: Option<update::ReleaseInfo>,
+    is_applying_update: bool,
     tx: Sender<WorkerMessage>,
     rx: Receiver<WorkerMessage>,
 }
@@ -197,6 +200,8 @@ struct TarkovApp {
 enum WorkerMessage {
     PriceUpdateFinished(Result<PriceUpdateSummary>),
     RecognitionFinished(Result<RecognitionSummary>),
+    UpdateAvailable(update::ReleaseInfo),
+    UpdateFailed(String),
 }
 
 struct PriceUpdateSummary {
@@ -302,7 +307,7 @@ impl TarkovApp {
             );
         }
 
-        Self {
+        let mut app = Self {
             db_path,
             items,
             item_count,
@@ -318,9 +323,32 @@ impl TarkovApp {
             is_updating_prices: false,
             is_recognizing: false,
             recognition_summary: None,
+            pending_update: None,
+            is_applying_update: false,
             tx,
             rx,
+        };
+
+        // First run (fresh install): the local database is empty, so fetch
+        // prices and item images automatically.
+        if item_count == 0 {
+            app.status = AppStatus::new(
+                "初回セットアップ: tarkov.dev から価格データを取得します...",
+                "First-time setup: fetching price data from tarkov.dev...",
+            );
+            app.start_price_update();
         }
+
+        // Check GitHub for a newer release in the background so startup is not
+        // delayed. A failed check is ignored (the user can't act on it anyway).
+        let update_tx = app.tx.clone();
+        thread::spawn(move || {
+            if let Ok(Some(info)) = update::check_latest() {
+                let _ = update_tx.send(WorkerMessage::UpdateAvailable(info));
+            }
+        });
+
+        app
     }
 
     fn refresh_items(&mut self) {
@@ -454,8 +482,43 @@ impl TarkovApp {
                         }
                     }
                 }
+                WorkerMessage::UpdateAvailable(info) => {
+                    self.pending_update = Some(info);
+                }
+                WorkerMessage::UpdateFailed(message) => {
+                    self.is_applying_update = false;
+                    self.pending_update = None;
+                    self.status = AppStatus::new(
+                        format!(
+                            "自動更新に失敗しました。ブラウザで開いた配布ページから手動で更新してください。{message}"
+                        ),
+                        format!(
+                            "Auto-update failed. Please update manually from the release page opened in your browser. {message}"
+                        ),
+                    );
+                }
             }
         }
+    }
+
+    fn start_apply_update(&mut self) {
+        let Some(info) = self.pending_update.clone() else {
+            return;
+        };
+        if self.is_applying_update {
+            return;
+        }
+        self.is_applying_update = true;
+
+        let tx = self.tx.clone();
+        thread::spawn(move || match update::apply_update(&info) {
+            // The updated executable has been relaunched; close this instance.
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                update::open_release_page(&info.page_url);
+                let _ = tx.send(WorkerMessage::UpdateFailed(format!("{err:#}")));
+            }
+        });
     }
 
     fn load_image_file(&mut self, ctx: &egui::Context, path: &Path) {
@@ -568,12 +631,63 @@ impl TarkovApp {
             }
         }
     }
+
+    fn draw_update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.pending_update.clone() else {
+            return;
+        };
+
+        egui::Window::new(t(self.language, "update_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(match self.language {
+                    UiLanguage::Japanese => {
+                        format!("新しいバージョン {} が公開されています。", info.version)
+                    }
+                    UiLanguage::English => {
+                        format!("A new version {} is available.", info.version)
+                    }
+                });
+
+                let notes = info.notes.trim();
+                if !notes.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("update_notes")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.label(notes);
+                        });
+                }
+
+                ui.add_space(8.0);
+                if self.is_applying_update {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(t(self.language, "update_downloading"));
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button(t(self.language, "update_yes")).clicked() {
+                            self.start_apply_update();
+                        }
+                        if ui.button(t(self.language, "update_later")).clicked() {
+                            self.pending_update = None;
+                        }
+                    });
+                }
+            });
+    }
 }
 
 impl eframe::App for TarkovApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_worker_messages(ctx);
         self.handle_dropped_files(ctx);
+        self.draw_update_dialog(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -962,18 +1076,39 @@ fn database_path() -> PathBuf {
 }
 
 fn data_dir() -> PathBuf {
-    app_base_dir().join("data")
+    let dir = user_data_dir().join("data");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn models_dir() -> PathBuf {
-    app_base_dir().join("models")
+    let dir = user_data_dir().join("models");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
-fn app_base_dir() -> PathBuf {
+/// Root directory for read/write app data (price DB, item images, OCR models).
+///
+/// In debug builds this stays alongside the source tree so development uses the
+/// checked-in `data/` and `models/`. In release builds the installed executable
+/// may live in a read-only or per-update location, so writable data goes to the
+/// user's roaming app-data folder instead.
+fn user_data_dir() -> PathBuf {
     if cfg!(debug_assertions) {
         return PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     }
 
+    if let Some(dirs) = directories::ProjectDirs::from("", "", "TarkovInventoryPriceCalculator") {
+        // `data_dir()` already ends in `...\<app>\data`; take its parent as the
+        // app root so `data/` and `models/` sit side by side under it.
+        return dirs
+            .data_dir()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dirs.data_dir().to_path_buf());
+    }
+
+    // Fallback: next to the executable (mirrors the previous behaviour).
     std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
@@ -1197,6 +1332,14 @@ fn t(language: UiLanguage, key: &str) -> &'static str {
         (UiLanguage::English, "zoom_reset") => "Reset",
         (UiLanguage::Japanese, "zoom_hint") => "ホイールで拡大",
         (UiLanguage::English, "zoom_hint") => "Scroll to zoom",
+        (UiLanguage::Japanese, "update_title") => "アップデート",
+        (UiLanguage::English, "update_title") => "Update Available",
+        (UiLanguage::Japanese, "update_yes") => "はい、更新する",
+        (UiLanguage::English, "update_yes") => "Yes, update",
+        (UiLanguage::Japanese, "update_later") => "後で",
+        (UiLanguage::English, "update_later") => "Later",
+        (UiLanguage::Japanese, "update_downloading") => "更新をダウンロード中...",
+        (UiLanguage::English, "update_downloading") => "Downloading update...",
         (UiLanguage::Japanese, "image") => "画像",
         (UiLanguage::English, "image") => "Image",
         (UiLanguage::Japanese, "size") => "サイズ",

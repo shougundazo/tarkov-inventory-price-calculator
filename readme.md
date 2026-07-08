@@ -42,7 +42,26 @@ OCR には純 Rust の [`ocrs`](https://github.com/robertknight/ocrs) / [`rten`]
 - 実行のみなら配布バイナリだけで動作します
 - ビルドには Rust（stable, edition 2024）と MSVC ツールチェーン（Visual Studio Build Tools ＋ Windows SDK）が必要です
 
-## ビルド
+## インストール（利用者向け）
+
+1. [Releases](https://github.com/shougundazo/tarkov-inventory-price-calculator/releases) から
+   `TarkovInventoryPriceCalculator-Setup.exe` をダウンロードして実行します。
+2. 管理者権限は不要です（`%LOCALAPPDATA%\Programs` にインストールされます）。
+   未署名のため、初回のみ SmartScreen の警告が出ることがあります（「詳細情報」→「実行」で続行）。
+3. 初回起動時に tarkov.dev から価格データ・アイテム画像・OCR モデルを自動取得します
+   （ネット接続が必要・数十MB）。以降はオフラインで動作します。
+
+### 自動更新
+
+新しいバージョンを公開すると、次回起動時に「新しいバージョンが公開されています。インストールしますか？」
+というポップアップが表示されます。「はい」を押すと本体（`Main.exe`）だけをその場で置き換えて再起動します。
+インストーラを別途実行しないため SmartScreen に妨げられません。更新に失敗した場合は Releases ページを
+自動で開くので、そこから手動で再インストールできます。
+
+データ（価格DB・アイテム画像・OCRモデル）は `%APPDATA%\TarkovInventoryPriceCalculator\` に保存され、
+更新やアンインストールでは消えません。
+
+## ビルド（開発者向け）
 
 ```powershell
 cargo build --release
@@ -51,6 +70,30 @@ cargo build --release
 生成物: `target\release\tarkov_inventory_price_calculator.exe`
 
 > PowerShell から実行してください。Git Bash では GNU の `link` が MSVC リンカを隠してしまいリンクに失敗します。
+
+### インストーラをローカル生成
+
+[Inno Setup](https://jrsoftware.org/isinfo.php) が必要です（`winget install JRSoftware.InnoSetup`）。
+
+```powershell
+installer\build.ps1
+```
+
+`dist\TarkovInventoryPriceCalculator-Setup.exe` が生成されます。
+
+### リリース手順（自動）
+
+1. `Cargo.toml` の `version` を上げる（例: `0.1.0` → `0.1.1`）。
+2. コミットして、同じバージョンのタグを push する:
+
+   ```powershell
+   git tag v0.1.1
+   git push origin v0.1.1
+   ```
+
+3. GitHub Actions（[.github/workflows/release.yml](.github/workflows/release.yml)）が自動でビルドし、
+   Release にインストーラ（`...Setup.exe`）と本体（`Main.exe`）を添付します。
+4. 既存ユーザーは次回起動時に自動更新ポップアップを受け取ります。
 
 ## セットアップと使い方
 
