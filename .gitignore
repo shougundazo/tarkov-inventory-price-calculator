@@ -1,0 +1,16 @@
+# Build artifacts
+/target
+/dist
+
+# Runtime data (regenerate with: Main.exe --sync-assets)
+/data
+
+# Downloaded OCR models
+*.rten
+
+# Debug / temporary output
+/tmp
+__pycache__/
+
+# Local editor & agent settings
+/.claude/settings.local.json
